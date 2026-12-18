@@ -153,6 +153,13 @@ defmodule Imp.Run do
           "attempt that is more likely, and a retry can then be billed twice. When " <>
           "absent, nothing is sent again."
     ],
+    max_cost: [
+      type: {:custom, __MODULE__, :validate_max_cost, []},
+      doc:
+        "Positive USD limit, unlimited when omitted. Each model response, including a " <>
+          "partial response, counts its charge (even zero) or, if absent, its estimate. " <>
+          "Unpriced responses add nothing. Metadata records `:cost_source` and `:total_cost`."
+    ],
     max_event_bytes: [
       type: @bound,
       default: 65_536,
@@ -205,6 +212,13 @@ defmodule Imp.Run do
   passed while it waited. Nor does it interrupt a tool that is already
   running; use `cancel/2` for that.
 
+  When spend reaches or exceeds `:max_cost`, the run cancels registered effects
+  and kills its task. `events/1` records `:run_cancelled` with error
+  `:max_cost_exceeded` and metadata `:max_cost`, `:total_cost`, `:charged_cost`
+  and `:estimated_cost` (only estimates counted toward the limit). Enforcement
+  happens on receipt of a response. That request can exceed the remaining
+  budget and concurrent requests already dispatched can incur further charges.
+
   An option this function does not know raises `ArgumentError`, so a
   misspelled `:authorize` cannot start a run whose tool calls nobody is asked
   about.
@@ -220,6 +234,7 @@ defmodule Imp.Run do
     authorize = opts[:authorize]
     authorization_timeout = opts[:authorization_timeout]
     admission = opts[:admission]
+    max_cost = opts[:max_cost]
     deadline = Imp.Deadline.resolve(Keyword.get(opts, :deadline, :infinity))
 
     id = Keyword.get_lazy(opts, :id, &new_id/0)
@@ -239,15 +254,18 @@ defmodule Imp.Run do
              id: id,
              event_sink: event_sink,
              request_retry: opts[:request_retry],
+             max_cost: max_cost,
              limits:
                Map.new(Keyword.take(opts, [:max_events, :max_event_bytes, :max_snapshot_bytes]))
            ) do
+      # Cost cancellation needs the task attached before the first response.
+      gated = deadline != :infinity or not is_nil(max_cost)
       gate = make_ref()
 
       body = fn ->
         if deadline != :infinity, do: Imp.Deadline.bind(deadline)
 
-        gate_answer = if deadline == :infinity, do: :go, else: await_gate(gate, owner)
+        gate_answer = if gated, do: await_gate(gate, owner), else: :go
 
         case gate_answer do
           :refuse -> {:error, :deadline_exceeded}
@@ -256,7 +274,7 @@ defmodule Imp.Run do
       end
 
       case start_task(body, admission) do
-        {:ok, task} when deadline != :infinity ->
+        {:ok, task} when gated ->
           # Admission may have waited for a place in the pool. A run whose
           # deadline passed meanwhile would fail its first request, so it is
           # not started at all. The task is told to return rather than being
@@ -331,6 +349,10 @@ defmodule Imp.Run do
         exit(:shutdown)
     end
   end
+
+  @doc false
+  def validate_max_cost(limit) when is_number(limit) and limit > 0, do: {:ok, limit}
+  def validate_max_cost(_other), do: {:error, "expected a positive number"}
 
   @doc false
   def validate_deadline(:infinity), do: {:ok, :infinity}
@@ -646,6 +668,15 @@ defmodule Imp.Run.Control do
 
   def start(opts), do: GenServer.start(__MODULE__, opts)
   def events(pid), do: GenServer.call(pid, :events)
+
+  # A response can synchronously cancel effects. Allow the same margin as cancel/3.
+  def emit(pid, :model_response, attrs) do
+    case GenServer.call(pid, {:emit, :model_response, attrs}, @cancellation_bound + 5_000) do
+      :ok -> :ok
+      :max_cost_exceeded -> exit(:shutdown)
+    end
+  end
+
   def emit(pid, kind, attrs), do: GenServer.call(pid, {:emit, kind, attrs})
   def first_seen?(pid, key), do: GenServer.call(pid, {:first_seen, key})
   def request_retry(pid), do: GenServer.call(pid, :request_retry)
@@ -726,6 +757,9 @@ defmodule Imp.Run.Control do
        dropped_events: 0,
        snapshot_bytes: 0,
        limits: limits,
+       max_cost: Keyword.get(opts, :max_cost),
+       charged_cost: 0,
+       estimated_cost: 0,
        terminal: nil,
        task_monitor: nil,
        cancellables: %{},
@@ -738,6 +772,13 @@ defmodule Imp.Run.Control do
   end
 
   @impl true
+  def handle_call({:emit, :model_response, attrs}, _from, %{terminal: nil} = state)
+      when is_number(state.max_cost) do
+    state = record_response(state, attrs)
+    # A child task may have emitted the response and survived the run task.
+    {:reply, state.cancelled || :ok, state}
+  end
+
   def handle_call({:emit, kind, attrs}, _from, state) do
     {:reply, :ok, record(state, kind, attrs)}
   end
@@ -803,12 +844,7 @@ defmodule Imp.Run.Control do
   end
 
   def handle_call({:cancel, reason, timeout}, _from, %{cancelled: nil} = state) do
-    call_cancellations(Map.values(state.cancellables), reason, timeout)
-
-    state =
-      record(state, :run_cancelled, %{error: reason, metadata: %{unfinished_effects: :unknown}})
-
-    {:reply, :ok, %{state | cancelled: reason, cancellables: %{}}}
+    {:reply, :ok, cancel_run(state, reason, timeout, %{})}
   end
 
   def handle_call({:cancel, _reason, _timeout}, _from, state), do: {:reply, :ok, state}
@@ -920,6 +956,48 @@ defmodule Imp.Run.Control do
         do: report(state, Map.put(event, :reason, :in_sink_when_stopped)),
         else: report_never_handed(state, event)
     end)
+  end
+
+  defp record_response(state, attrs) do
+    metadata = attrs[:metadata] || %{}
+
+    {source, state} =
+      case metadata do
+        %{cost: cost} when is_number(cost) ->
+          {:cost, %{state | charged_cost: state.charged_cost + cost}}
+
+        %{estimated_cost: cost} when is_number(cost) ->
+          {:estimated_cost, %{state | estimated_cost: state.estimated_cost + cost}}
+
+        _ ->
+          {nil, state}
+      end
+
+    total = state.charged_cost + state.estimated_cost
+    metadata = Map.merge(metadata, %{cost_source: source, total_cost: total})
+    state = record(state, :model_response, Map.put(attrs, :metadata, metadata))
+
+    if total >= state.max_cost do
+      totals = %{
+        max_cost: state.max_cost,
+        total_cost: total,
+        charged_cost: state.charged_cost,
+        estimated_cost: state.estimated_cost
+      }
+
+      state = cancel_run(state, :max_cost_exceeded, @cancellation_bound, totals)
+      Process.exit(state.task_pid, :kill)
+      state
+    else
+      state
+    end
+  end
+
+  defp cancel_run(state, reason, timeout, metadata) do
+    call_cancellations(Map.values(state.cancellables), reason, timeout)
+    metadata = Map.put(metadata, :unfinished_effects, :unknown)
+    state = record(state, :run_cancelled, %{error: reason, metadata: metadata})
+    %{state | cancelled: reason, cancellables: %{}}
   end
 
   defp record(%{terminal: terminal} = state, _kind, _attrs) when not is_nil(terminal), do: state
