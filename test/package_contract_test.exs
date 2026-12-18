@@ -18,6 +18,7 @@ defmodule PackageContractTest do
   ]
 
   @product_files [
+                   "docs/support-status.md",
                    "lib/imp.ex",
                    "lib/imp/clients/req_llm.ex",
                    "lib/imp/lm/static.ex",

@@ -154,13 +154,16 @@ access, because erlexec's build fetches rebar3 plugins. It reaches models throug
 [ReqLLM](https://hex.pm/packages/req_llm), so any provider ReqLLM supports
 works.
 
-Imp 0.14 is experimental. Its API may still change, and its optimizers need
-large-scale benchmarking. Bug reports and pull requests are welcome.
+Imp is pre-1.0. Check the [support status](docs/support-status.md) to see
+which APIs you can rely on and which may change in a minor release.
+Bug reports and pull requests are welcome.
 
 ## Learn
 
 - [Getting started](docs/getting-started/index.md) builds one program step by
   step, from the first call to a supervised server, with real scores.
+- [What is stable, experimental, or unmaintained](docs/support-status.md)
+  shows what CI tests in each area.
 - [Coming from DSPy](docs/coming-from-dspy.md) maps DSPy's names to Imp's.
 - [Tutorials](https://github.com/deepfates/imp/tree/v0.18.1/livebooks) are Livebook notebooks
   you can run offline or with a key.

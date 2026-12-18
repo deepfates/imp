@@ -328,7 +328,8 @@ defmodule Imp.MixProject do
   defp product_docs do
     [
       "docs/coming-from-dspy.md",
-      "docs/production.md"
+      "docs/production.md",
+      "docs/support-status.md"
     ]
   end
 

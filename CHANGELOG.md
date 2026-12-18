@@ -4,6 +4,11 @@ User-visible changes to Imp are recorded here.
 
 ## Unreleased
 
+### Added
+
+- A [support status guide](docs/support-status.md) maps each area of Imp to
+  its stability and CI coverage.
+
 ## 0.18.1 — 2026-10-26
 
 The library is 0.18.0's, which was tagged but never published to Hex: a
